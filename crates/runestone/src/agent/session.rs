@@ -218,6 +218,12 @@ pub fn verify_requests(eng: &Engine, branch: &str) -> Result<Vec<(String, bool)>
     Ok(out)
 }
 
+/// Acceptance and world restoration are independent outcomes of a check.
+struct CheckOutcome {
+    green: bool,
+    rolled_back: bool,
+}
+
 impl<'a> Session<'a> {
     /// Start a session on an empty branch: the system prompt, tool definitions and config are stored once.
     pub fn spawn(eng: &Engine, branch: &str, cfg: &Config, date: &str) -> Result<Event> {
@@ -269,7 +275,12 @@ impl<'a> Session<'a> {
         self.eng.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
         let _cancel = super::cancel::install(self.eng.cancel.clone());
         let mut since_check = 0usize; // file-changing calls since the last check
-        let mut dirty = false; // files changed since the last check
+        // Reconstruct pending edits on resume, rather than forgetting an interrupted check.
+        let mut dirty = if self.checks.is_some() {
+            let chain = self.chain()?;
+            let tree = self.eng.world.snapshot()?;
+            chain.iter().rev().find(|e| e.kind == "check").and_then(Event::tree) != Some(tree.as_str())
+        } else { false };
         let mut usage = Usage::default();
         for step in 1..=self.max_steps {
             let (req, seen) = self.eng.render_head(&self.branch)?;
@@ -319,14 +330,20 @@ impl<'a> Session<'a> {
                 continue;
             }
             if uses.is_empty() {
-                self.eng.record(&self.branch, "turn.end", json!({ "stop": stop }))?;
                 if dirty && self.checks.is_some() {
                     dirty = false;
                     since_check = 0;
-                    if self.run_check()? {
-                        continue; // rolled back to the best state: keep working from there
+                    let outcome = self.run_check_outcome()?;
+                    if !outcome.green || outcome.rolled_back {
+                        continue; // failed-check feedback or the restored world needs another step
                     }
                 }
+                if self.checks.is_some() && self.chain()?.iter().rev().find(|e| e.kind == "check")
+                    .is_some_and(|e| e.body["score"]["green"] == false)
+                {
+                    continue; // final check feedback is in the next exact rendered request
+                }
+                self.eng.record(&self.branch, "turn.end", json!({ "stop": stop }))?;
                 return Ok(TurnResult { text, steps: step, stop, usage });
             }
             let mut ctx = tools::Ctx { worktree: self.eng.world.worktree.clone(), tmp: tmp.clone(), seen, offline: false, alias: self.eng.world.alias.clone() };
@@ -368,12 +385,12 @@ impl<'a> Session<'a> {
                 self.run_check()?;
             }
         }
-        self.eng.record(&self.branch, "turn.end", json!({ "stop": "max_steps" }))?;
         // The step limit is a stable boundary too. Do not leave the last edits unchecked just
         // because they did not reach check_every, and allow rollback without buying another call.
         if dirty && self.checks.is_some() {
             self.run_check()?;
         }
+        self.eng.record(&self.branch, "turn.end", json!({ "stop": "max_steps" }))?;
         Ok(TurnResult { text: format!("Stopped after {} steps.", self.max_steps), steps: self.max_steps, stop: "max_steps".into(), usage })
     }
 
@@ -484,7 +501,11 @@ impl<'a> Session<'a> {
 
     /// Check the current world and record the result. Returns true when it triggered a rollback.
     pub fn run_check(&mut self) -> Result<bool> {
-        let Some(cfg) = self.checks.clone() else { return Ok(false) };
+        Ok(self.run_check_outcome()?.rolled_back)
+    }
+
+    fn run_check_outcome(&mut self) -> Result<CheckOutcome> {
+        let Some(cfg) = self.checks.clone() else { return Ok(CheckOutcome { green: true, rolled_back: false }) };
         let chain = self.chain()?;
         let tree = self.eng.world.snapshot()?;
         let res = crate::checks::run(self.eng, &tree, &cfg.cmd, cfg.timeout)?;
@@ -513,10 +534,8 @@ impl<'a> Session<'a> {
         }
         self.eng.record_tree(&self.branch, "check", &tree, body)?;
         self.ui.check(&res);
-        if cfg.rollback_after > 0 {
-            return self.maybe_rollback(cfg.rollback_after);
-        }
-        Ok(false)
+        let rolled_back = cfg.rollback_after > 0 && self.maybe_rollback(cfg.rollback_after)?;
+        Ok(CheckOutcome { green: sc.green, rolled_back })
     }
 
     /// Restore the best checked state when the last `n` checks were all worse than it.

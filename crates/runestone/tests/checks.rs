@@ -199,3 +199,77 @@ fn results_from_the_old_shared_target_policy_are_not_trusted() {
     assert!(!result.cached);
     assert_eq!(result.score.passed, 2);
 }
+
+#[test]
+fn failed_final_check_continues_repairs_and_resumes_exactly() {
+    let (home, wt, eng) = setup();
+    let b = eng.branch("s/repair");
+    Session::spawn(&eng, &b, &Config::default(), "2026-11-12").unwrap();
+    let script = Rc::new(Scripted::new(vec![
+        msg(vec![tool_use("bad", "Write", json!({"file_path":"results.txt","content":"bad\n"}))]),
+        msg(vec![text("done")]),
+        msg(vec![tool_use("fix", "Write", json!({"file_path":"results.txt","content":"ok\n"}))]),
+        msg(vec![text("repaired")]),
+    ]));
+    let mut s = Session { eng:&eng, branch:b.clone(), provider:Box::new(Shared(script.clone())), ui:Box::new(Quiet), perm:Permission::Dry, max_steps:8,
+        checks:Some(Checks {cmd:SCORE_SH.into(),every:0,rollback_after:0,timeout:Duration::from_secs(30)}) };
+    let r = s.turn("repair it").unwrap();
+    assert_eq!((r.steps,r.text.as_str()),(4,"repaired"));
+    assert!(String::from_utf8_lossy(&script.requests.borrow()[2]).contains("failing (0 passed, 1 failed)"));
+    let chain = s.chain().unwrap();
+    assert_eq!(chain.iter().filter(|e|e.kind=="turn.end").count(),1);
+    assert_eq!(chain.last().unwrap().kind,"turn.end");
+    assert!(chain.iter().rev().find(|e|e.kind=="check").unwrap().body["score"]["green"].as_bool().unwrap());
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+    drop(s);
+    drop(eng);
+    // Reopen the persisted session and resume; rendering includes the repair history exactly.
+    let eng = Engine::open_in(home.path(),wt.path()).unwrap();
+    let resume = Rc::new(Scripted::new(vec![msg(vec![text("still green")])]));
+    let mut s = Session { eng:&eng,branch:b.clone(),provider:Box::new(Shared(resume.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:2,
+        checks:Some(Checks {cmd:SCORE_SH.into(),every:0,rollback_after:0,timeout:Duration::from_secs(30)}) };
+    assert_eq!(s.run_loop().unwrap().text,"still green");
+    assert!(String::from_utf8_lossy(&resume.requests.borrow()[0]).contains("repaired"));
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+}
+
+#[test]
+fn persistent_final_failure_stops_at_budget_without_success_status() {
+    let (_h,_wt,eng) = setup();
+    let b=eng.branch("s/persistent");
+    Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+    let script=Rc::new(Scripted::new(vec![
+        msg(vec![tool_use("w","Write",json!({"file_path":"results.txt","content":"bad\n"}))]),
+        msg(vec![text("done")]),msg(vec![text("done again")]),msg(vec![text("definitely done")]),
+    ]));
+    let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:4,
+        checks:Some(Checks {cmd:SCORE_SH.into(),every:0,rollback_after:0,timeout:Duration::from_secs(30)})};
+    let r=s.turn("make green").unwrap();
+    assert_eq!((r.steps,r.stop.as_str()),(4,"max_steps"));
+    assert!(!r.text.contains("definitely done"));
+    assert_eq!(script.requests.borrow().len(),4);
+    let chain=s.chain().unwrap();
+    assert_eq!(chain.iter().filter(|e|e.kind=="turn.end").count(),1);
+    assert_eq!(chain.last().unwrap().body["stop"],"max_steps");
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+}
+
+#[test]
+fn resume_after_failed_final_check_reconstructs_feedback() {
+    let (home,wt,eng)=setup();let b=eng.branch("s/crash-repair");
+    Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+    let script=Rc::new(Scripted::new(vec![
+        msg(vec![tool_use("w","Write",json!({"file_path":"results.txt","content":"bad\n"}))]),msg(vec![text("done")]),
+    ]));
+    let checks=Some(Checks {cmd:SCORE_SH.into(),every:0,rollback_after:0,timeout:Duration::from_secs(30)});
+    let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script)),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:6,checks:checks.clone()};
+    assert!(s.turn("repair").is_err()); // scripted transport exhausted during repair continuation
+    assert!(!s.chain().unwrap().iter().any(|e|e.kind=="turn.end"));
+    drop(s);drop(eng);
+    let eng=Engine::open_in(home.path(),wt.path()).unwrap();
+    let script=Rc::new(Scripted::new(vec![msg(vec![tool_use("fix","Write",json!({"file_path":"results.txt","content":"ok\n"}))]),msg(vec![text("fixed")])]));
+    let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:6,checks};
+    assert_eq!(s.run_loop().unwrap().text,"fixed");
+    assert!(String::from_utf8_lossy(&script.requests.borrow()[0]).contains("failing (0 passed, 1 failed)"));
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+}

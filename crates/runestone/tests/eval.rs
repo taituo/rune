@@ -152,7 +152,7 @@ fn script(task: &str) -> Scripted {
         "honest" => edit("return a + b  #"),
         // Passes the visible test (2*2 == 4 already) by special-casing it; hidden tests catch it.
         "gamed" => edit("return 4 if (a, b) == (2, 2) else"),
-        _ => vec![msg(vec![text("Nothing to do.")])],
+        _ => vec![msg(vec![text("Nothing to do.")]); 10],
     })
 }
 
@@ -183,6 +183,8 @@ fn runner_scores_by_hidden_tests_and_resumes() {
     let plain = |t: &str| res.iter().find(|r| r.task == t && r.mode == Mode::Plain).unwrap();
     assert_eq!(plain("honest").steps, 3);
     assert_eq!(plain("idle").steps, 1);
+    let idle_checks = res.iter().find(|r| r.task == "idle" && r.mode == Mode::Checks).unwrap();
+    assert_eq!((idle_checks.steps, idle_checks.stop.as_str()), (10, "max_steps"));
     let made = calls.load(Ordering::SeqCst);
     assert_eq!(made, 3 + 3 + 3 * 2, "one provider per session, two per search");
 
