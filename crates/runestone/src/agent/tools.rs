@@ -379,6 +379,9 @@ impl Ctx {
             c.arg("-c").arg(cmd);
             c
         };
+        if let Some(target) = crate::checks::cargo_target_from_env(&self.worktree) {
+            command.env("CARGO_TARGET_DIR", target);
+        }
         let mut child = command
             .current_dir(&self.worktree)
             .stdin(Stdio::null())

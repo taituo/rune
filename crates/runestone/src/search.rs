@@ -297,6 +297,9 @@ fn attempt(
             &tree,
             json!({ "search": sid, "attempt": i, "visible": o.visible, "diff_lines": o.diff_lines }),
         )?;
+        if !spec.keep_dirs {
+            crate::checks::clean_cargo_target(&work);
+        }
         let _ = std::fs::remove_file(&feng.world.index_path);
         Ok(())
     })();

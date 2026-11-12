@@ -84,6 +84,10 @@ rejected, rather than counted as regressions. Per-candidate reasons and compiler
 previously written to that directory. Interface signatures are not inferred or added to the prompt.
 `--max-steps` sets the budget written by the miner; edit `max_steps` in an individual task JSON for a
 different budget on that task. Older task JSON files retain the default of 40 calls.
+Cargo artifacts are isolated per workspace under `CARGO_TARGET_DIR/rune-workspaces/` when a cache root
+is configured. This includes model Bash commands, automatic checks and final scoring: a shared target
+for different historical sources can silently run the wrong test binary. Validation and discarded
+fork/scoring caches are cleaned after use; check results from the older shared-target policy are ignored.
 
 A task is a starting tree (a repo at a commit, or a directory), a prompt, an optional visible check, and
 hidden tests (inline files, a directory, or paths from a commit) laid over the final tree only to score it.

@@ -188,3 +188,14 @@ fn step_limit_checks_the_last_edit_and_can_roll_it_back() {
         assert!(verify_requests(&eng, &b).unwrap().iter().all(|(_, ok)| *ok));
     }
 }
+
+#[test]
+fn results_from_the_old_shared_target_policy_are_not_trusted() {
+    let (_home, wt, eng) = setup();
+    fs::write(wt.path().join("results.txt"), "ok\nok\n").unwrap();
+    let tree = eng.world.snapshot().unwrap();
+    eng.store.put_result(&tree, SCORE_SH, 0, "99 passed, 0 failed").unwrap();
+    let result = checks::run(&eng, &tree, SCORE_SH, Duration::from_secs(30)).unwrap();
+    assert!(!result.cached);
+    assert_eq!(result.score.passed, 2);
+}

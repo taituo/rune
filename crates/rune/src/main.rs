@@ -299,8 +299,8 @@ fn task_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn eval_cmd(cmd: &EvalCmd) -> Result<()> {
     use runestone::eval;
-    // Cells and validations build the same project over and over: share one cargo target dir so
-    // dependencies compile once (set before any thread starts; inherited by every check and Bash call).
+    // Cache root, set before any worker starts. Checks and Bash partition it per workspace:
+    // sharing package artifacts between historical checkouts can execute the wrong binary.
     if std::env::var_os("CARGO_TARGET_DIR").is_none() && !matches!(cmd, EvalCmd::Report { .. }) {
         std::env::set_var("CARGO_TARGET_DIR", runestone::engine::rune_home().join("cache/cargo-target"));
     }

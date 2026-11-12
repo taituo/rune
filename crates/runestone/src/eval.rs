@@ -457,11 +457,13 @@ pub fn validate_repeated(task: &Task, scratch: &Path, runs: usize) -> Result<Val
     let mut phases = Vec::new();
     for (i, base) in [task.base.clone(), Some(commit)].into_iter().enumerate() {
         let mut stages = Vec::new();
-        for attempt in 0..runs {
+        let dir = scratch.join(format!("{}.{i}", task.name));
+        let mut target = None;
+        for _ in 0..runs {
             // Fresh source and test state for every repetition; the Cargo dependency cache can stay.
-            let dir = scratch.join(format!("{}.{i}.{attempt}", task.name));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir)?;
+            target = checks::cargo_target_from_env(&dir);
             let result = (|| -> Result<ValidationStage> {
                 Task { base: base.clone(), ..task.clone() }.materialize(&dir)?;
                 task.apply_hidden(&dir)?;
@@ -479,6 +481,9 @@ pub fn validate_repeated(task: &Task, scratch: &Path, runs: usize) -> Result<Val
             let runnable = matches!(stage.status, ValidationStatus::Passed | ValidationStatus::TestFailure);
             stages.push(stage);
             if !runnable { break; } // already unsound; do not repeat compiler errors or timeouts
+        }
+        if let Some(target) = target {
+            let _ = std::fs::remove_dir_all(target);
         }
         phases.push(stages);
     }
@@ -746,7 +751,10 @@ fn attempt(task: &Task, mode: Mode, run: usize, opts: &RunOpts, providers: &Prov
     res.hidden_exit = Some(exit);
     res.pass = exit == 0;
     res.hidden_tail = out.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    checks::clean_cargo_target(&scored);
     let _ = std::fs::remove_dir_all(&scored);
+    checks::clean_cargo_target(wt);
+    checks::clean_cargo_target(&home.join("checks").join(&eng.world.key));
     Ok(())
 }
 

@@ -7,7 +7,8 @@
 use crate::engine::Engine;
 use anyhow::Result;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -108,7 +109,9 @@ pub fn parse(output: &str, exit: i64) -> Score {
 }
 
 pub fn run(eng: &Engine, tree: &str, cmd: &str, timeout: Duration) -> Result<CheckResult> {
-    if let Some((exit, out)) = eng.store.result(tree, cmd)? {
+    // Results produced with the old shared Cargo target may have run another tree's binary.
+    let cache_cmd = format!("workspace-target-v1:{cmd}");
+    if let Some((exit, out)) = eng.store.result(tree, &cache_cmd)? {
         return Ok(CheckResult {
             cmd: cmd.into(),
             tree: tree.into(),
@@ -123,7 +126,7 @@ pub fn run(eng: &Engine, tree: &str, cmd: &str, timeout: Duration) -> Result<Che
     eng.world.checkout_into(&dir, tree)?;
     let (exit, out, duration_ms) = exec(&dir, cmd, timeout)?;
     let kept = tail(&out, 200);
-    eng.store.put_result(tree, cmd, exit, &kept)?;
+    eng.store.put_result(tree, &cache_cmd, exit, &kept)?;
     Ok(CheckResult {
         cmd: cmd.into(),
         tree: tree.into(),
@@ -139,11 +142,38 @@ pub fn run(eng: &Engine, tree: &str, cmd: &str, timeout: Duration) -> Result<Che
 /// Run `cmd` in `dir` (offline when possible), in its own process group, killed on timeout.
 /// Returns (exit, combined output, milliseconds). Exit -2 = timed out.
 pub fn exec(dir: &Path, cmd: &str, timeout: Duration) -> Result<(i64, String, u64)> {
+    let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    exec_with_target(dir, cmd, timeout, root.as_deref())
+}
+
+/// Cargo can reuse a package from another checkout if its source timestamps look old enough.
+/// Scope the configured cache root by canonical workspace, including forks and scored trees.
+pub(crate) fn cargo_target(dir: &Path, root: &Path) -> PathBuf {
+    let workspace = std::fs::canonicalize(dir).unwrap_or_else(|_| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let root = if root.is_absolute() { root.to_path_buf() } else { workspace.join(root) };
+    let key = hex::encode(Sha256::digest(workspace.to_string_lossy().as_bytes()));
+    root.join("rune-workspaces").join(&key[..16])
+}
+
+pub(crate) fn cargo_target_from_env(dir: &Path) -> Option<PathBuf> {
+    std::env::var_os("CARGO_TARGET_DIR").map(|root| cargo_target(dir, Path::new(&root)))
+}
+
+pub(crate) fn clean_cargo_target(dir: &Path) {
+    if let Some(target) = cargo_target_from_env(dir) {
+        let _ = std::fs::remove_dir_all(target);
+    }
+}
+
+fn exec_with_target(dir: &Path, cmd: &str, timeout: Duration, target_root: Option<&Path>) -> Result<(i64, String, u64)> {
     let start = Instant::now();
     let mut c = Command::new("bash");
     c.arg("-c").arg(cmd);
     if crate::agent::tools::offline_available() {
         crate::sandbox::offline(&mut c, true); // no network, loopback up
+    }
+    if let Some(root) = target_root {
+        c.env("CARGO_TARGET_DIR", cargo_target(dir, root));
     }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -174,4 +204,31 @@ pub fn exec(dir: &Path, cmd: &str, timeout: Duration) -> Result<(i64, String, u6
 fn tail(s: &str, lines: usize) -> String {
     let v: Vec<&str> = s.lines().collect();
     v[v.len().saturating_sub(lines)..].join("\n")
+}
+
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn different_workspaces_cannot_reuse_each_others_cargo_binaries() {
+        let d = tempfile::tempdir().unwrap();
+        // Both versions exist before either build, as happens with parallel eval cells. A fresh
+        // materialization timestamp alone is insufficient once the other checkout builds later.
+        for (name, value) in [("a", 0), ("b", 1)] {
+            let p = d.path().join(name);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::create_dir_all(p.join("tests")).unwrap();
+            std::fs::write(p.join("Cargo.toml"), "[package]\nname=\"target-fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n").unwrap();
+            std::fs::write(p.join("src/lib.rs"), format!("pub fn value()->u8{{{value}}}\n")).unwrap();
+            std::fs::write(p.join("tests/probe.rs"), "#[test] fn probe(){println!(\"VALUE={}\",target_fixture::value());}\n").unwrap();
+        }
+        let root = d.path().join("cache");
+        for (name, expected) in [("a", 0), ("b", 1), ("a", 0)] {
+            let (exit, output, _) = exec_with_target(&d.path().join(name), "cargo test -q --offline --test probe -- --nocapture", Duration::from_secs(30), Some(&root)).unwrap();
+            assert_eq!(exit, 0, "{output}");
+            assert!(output.contains(&format!("VALUE={expected}")), "{name}: {output}");
+        }
+    }
 }
