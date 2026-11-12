@@ -273,3 +273,55 @@ fn resume_after_failed_final_check_reconstructs_feedback() {
     assert!(String::from_utf8_lossy(&script.requests.borrow()[0]).contains("failing (0 passed, 1 failed)"));
     assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
 }
+
+#[test]
+fn green_to_red_rolls_back_even_with_more_passing_tests_fresh_or_cached() {
+    for cached in [false,true] {
+        for passed in [10,11] {
+            let (_h,wt,eng)=setup();
+            let good="ok\n".repeat(10);
+            let bad=format!("{}bad\n","ok\n".repeat(passed));
+            fs::write(wt.path().join("results.txt"),&good).unwrap();
+            if cached {
+                checks::run(&eng,&eng.world.snapshot().unwrap(),SCORE_SH,Duration::from_secs(30)).unwrap();
+                fs::write(wt.path().join("results.txt"),&bad).unwrap();
+                checks::run(&eng,&eng.world.snapshot().unwrap(),SCORE_SH,Duration::from_secs(30)).unwrap();
+                fs::write(wt.path().join("results.txt"),&good).unwrap();
+            }
+            let b=eng.branch("s/green-red");Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+            let script=Rc::new(Scripted::new(vec![msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),msg(vec![tool_use("regress","Write",json!({"file_path":"results.txt","content":bad}))]),msg(vec![text("restored")])]));
+            let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:4,
+                checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
+            s.run_check().unwrap();
+            assert_eq!(s.turn("preserve acceptance").unwrap().text,"restored");
+            assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),good);
+            let chain=eng.lineage(&b).unwrap();
+            assert_eq!(chain.iter().filter(|e|e.kind=="world.rewind").count(),1);
+            assert!(chain.iter().filter(|e|e.kind=="check").all(|e|e.body["cached"]==cached));
+            assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+        }
+    }
+}
+
+#[test]
+fn initially_red_progress_and_explicit_trap_scores_keep_the_best_partial_state() {
+    for explicit in [false,true] {
+        let (_h,wt,eng)=setup();
+        let (initial,better,worse,cmd)=if explicit {
+            ("rune-score: 1\n","rune-score: 7\n","rune-score: 3\n","cat results.txt; exit 1")
+        } else { ("ok\nbad\nbad\n","ok\nok\nbad\n","ok\nbad\nbad\nbad\n",SCORE_SH) };
+        fs::write(wt.path().join("results.txt"),initial).unwrap();
+        let b=eng.branch("s/red-progress");Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+        let script=Rc::new(Scripted::new(vec![
+            msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),
+            msg(vec![tool_use("improve","Write",json!({"file_path":"results.txt","content":better}))]),
+            msg(vec![tool_use("regress","Write",json!({"file_path":"results.txt","content":worse}))]),msg(vec![text("still red")]),
+        ]));
+        let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:4,
+            checks:Some(Checks {cmd:cmd.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
+        s.run_check().unwrap();assert_eq!(s.turn("make progress").unwrap().stop,"max_steps");
+        assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),better);
+        assert_eq!(eng.lineage(&b).unwrap().iter().filter(|e|e.kind=="world.rewind").count(),1);
+        assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+    }
+}

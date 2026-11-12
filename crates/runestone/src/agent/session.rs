@@ -541,20 +541,20 @@ impl<'a> Session<'a> {
     /// Restore the best checked state when the last `n` checks were all worse than it.
     fn maybe_rollback(&mut self, n: usize) -> Result<bool> {
         let chain = self.chain()?;
-        let scores: Vec<(usize, f64)> = chain
+        let scores: Vec<(usize, crate::checks::Score)> = chain
             .iter()
             .enumerate()
             .filter(|(_, e)| e.kind == "check")
-            .map(|(i, e)| (i, e.body["score"]["value"].as_f64().unwrap_or(0.0)))
+            .filter_map(|(i, e)| serde_json::from_value(e.body["score"].clone()).ok().map(|score| (i, score)))
             .collect();
-        // Best = highest value; on ties the latest, which keeps the most progress.
-        let Some(&(best_idx, best)) = scores.iter().fold(None, |acc: Option<&(usize, f64)>, x| match acc {
-            Some(a) if a.1 > x.1 => Some(a),
+        // Acceptance outranks progress; on ties keep the latest state.
+        let Some((best_idx, best)) = scores.iter().fold(None, |acc: Option<&(usize, crate::checks::Score)>, x| match acc {
+            Some(a) if a.1.compare(&x.1).is_gt() => Some(a),
             _ => Some(x),
         }) else {
             return Ok(false);
         };
-        let streak = scores.iter().rev().take_while(|&&(_, v)| v < best).count();
+        let streak = scores.iter().rev().take_while(|(_, v)| v.compare(best).is_lt()).count();
         if streak < n {
             return Ok(false);
         }
@@ -568,14 +568,14 @@ impl<'a> Session<'a> {
         if done >= MAX_ROLLBACKS {
             return Ok(false);
         }
-        let target = chain[best_idx].clone();
+        let target = chain[*best_idx].clone();
         let plan = rewind::plan(self.eng, &self.branch, &target, Mode::KeepHuman)?;
         if !plan.external.is_empty() {
             self.ui.note("[rune] checks regressed, but rolling back would cross actions that reached the outside world; not rolling back.");
             return Ok(false);
         }
         let is_task_start = |e: &Event| (e.kind == "turn.start" && e.id == task) || (e.kind == "world.rewind" && e.str("task") == Some(&task));
-        let has_prompt = chain[..=best_idx].iter().any(|e| is_task_start(e));
+        let has_prompt = chain[..=*best_idx].iter().any(|e| is_task_start(e));
         let prompt = if has_prompt { None } else { self.eng.store.get(&task)?.str("prompt").map(str::to_string) };
         let attempts: Vec<String> = plan
             .dropped
@@ -588,7 +588,7 @@ impl<'a> Session<'a> {
             let s = &target.body["score"];
             match (s["passed"].as_u64(), s["failed"].as_u64()) {
                 (Some(p), Some(f)) if p + f > 0 => format!("{p} passed, {f} failed"),
-                _ => format!("score {best}"),
+                _ => format!("score {}", best.value),
             }
         };
         let rest = rewind::note(&plan, None, prompt.as_deref());

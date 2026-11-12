@@ -140,6 +140,18 @@ rune bench
 
 Without hooks you can drive it by hand: `rune record turn.start|tool.pre|tool.post|turn.end|manual`.
 
+## Automatic check comparison
+
+Automatic check comparison orders acceptance before partial progress: an exit-zero
+(green) result always outranks a failing (red) result, even if the red result reports
+more passing tests or a larger `rune-score:`. Within the same acceptance status,
+higher progress wins: finite `rune-score: N` when supplied, otherwise the parsed
+passing-test count, otherwise 1 for green / 0 for red. Equal scores keep the latest
+checked state; only strictly worse consecutive checks count toward automatic
+rollback. Initially red tasks can therefore retain partial improvements. Passing-test
+counts are only a heuristic for a stable suite, not proof of quality when tests change.
+Fresh and cached checks use the same comparison policy.
+
 ## Known limits
 
 - Snapshots scan (`add -A`). Overlay write-capture slots in behind `World::snapshot()`.

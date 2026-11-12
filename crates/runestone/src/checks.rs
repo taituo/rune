@@ -6,19 +6,27 @@
 
 use crate::engine::Engine;
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Score {
     pub passed: u64,
     pub failed: u64,
     pub green: bool,
     /// Higher is better. Passed tests when the output says, else 1 for green and 0 for red.
     pub value: f64,
+}
+
+impl Score {
+    /// Acceptance first, then partial progress within the same acceptance status.
+    /// Test counts are a heuristic, not a comparable metric across different suites.
+    pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.green.cmp(&other.green).then_with(|| self.value.partial_cmp(&other.value).unwrap_or(std::cmp::Ordering::Equal))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,7 +66,7 @@ pub fn detect(dir: &Path) -> Option<String> {
     None
 }
 
-/// Parse common test runners' summaries. `rune-score: N` in the output overrides everything.
+/// Parse test summaries. Finite `rune-score: N` overrides progress, never acceptance.
 pub fn parse(output: &str, exit: i64) -> Score {
     let green = exit == 0;
     let mut passed = 0u64;
@@ -72,7 +80,7 @@ pub fn parse(output: &str, exit: i64) -> Score {
     for line in output.lines() {
         let l = line.trim();
         if let Some(v) = l.strip_prefix("rune-score:") {
-            explicit = v.trim().parse().ok();
+            explicit = v.trim().parse::<f64>().ok().filter(|v| v.is_finite());
         }
         // cargo: "test result: ok. 8 passed; 0 failed; ..."
         // pytest: "3 passed, 1 failed in 0.1s"; jest: "Tests: 1 failed, 3 passed, 4 total"
