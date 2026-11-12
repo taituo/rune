@@ -69,18 +69,27 @@ now dominates a search's start.
 ## Measurement (`rune eval`)
 
 ```sh
-rune eval mine . --out eval/tasks             # commits that change code + tests → tasks (tests held out)
+rune eval mine . --out eval/tasks --validate --max-steps 20  # smallest changes first; reject build failures
 rune eval run eval/tasks --modes plain,checks,rollback,search --runs 3 --jobs 2 --out eval/out
 rune eval report eval/out                      # report.md + report.json from the per-cell results
 ```
+
+Mining records changed files, hunks and code lines in each task's `change` object and orders by files,
+then hunks, then code lines. `--validate` accepts only tests that compile and fail at the base, and pass
+at the source commit. New-API compile failures, collection errors, timeouts and missing tools are
+rejected, rather than counted as regressions. Per-candidate reasons and compiler/test diagnostics go to
+`eval/tasks.validation.json` (beside the task directory). Rejected candidates are removed if they were
+previously written to that directory. Interface signatures are not inferred or added to the prompt.
+`--max-steps` sets the budget written by the miner; edit `max_steps` in an individual task JSON for a
+different budget on that task. Older task JSON files retain the default of 40 calls.
 
 A task is a starting tree (a repo at a commit, or a directory), a prompt, an optional visible check, and
 hidden tests (inline files, a directory, or paths from a commit) laid over the final tree only to score it.
 The miner starts each task at the commit's parent, uses the commit message as the prompt, and runs exactly
 the commit's test files (`cargo test --offline -p … --test …`, pytest paths, …). Each (task, mode, run) cell
 runs in its own copy; results are written per cell, so a run resumes where it stopped. Search mode selects
-by the visible check only: the hidden tests never steer, they only score. On rune's own history the miner
-finds 6 tasks; with an idle model, the held-out test is what fails.
+by the visible check only: the hidden tests never steer, they only score. Keep the validation report
+with the results so rejected candidates remain auditable.
 
 ## Versioned world
 

@@ -33,6 +33,10 @@ fn task_files_parse_and_resolve_relative_paths() {
         fs::write(&p, bad.to_string()).unwrap();
         assert!(Task::load(&p).is_err(), "{bad}");
     }
+    fs::write(&p, json!({"name":"t", "repo":".", "prompt":"x", "hidden":{"cmd":"true"}, "max_steps":3}).to_string()).unwrap();
+    assert_eq!(Task::load(&p).unwrap().max_steps, 3);
+    fs::write(&p, json!({"name":"t", "repo":".", "prompt":"x", "hidden":{"cmd":"true"}, "max_steps":0}).to_string()).unwrap();
+    assert!(Task::load(&p).is_err());
     // Round trip: what the miner writes, the loader reads.
     let t2 = Task { hidden: eval::HiddenTests { cmd: "c".into(), commit: Some("abc".into()), paths: vec!["tests/a.rs".into()], ..Default::default() }, ..t };
     fs::write(&p, serde_json::to_string(&t2).unwrap()).unwrap();
@@ -256,4 +260,98 @@ fn runner_keeps_usage_after_provider_error() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(opts.out.join("report.json")).unwrap()).unwrap();
     assert_eq!(report["modes"][0]["mean_input_tokens"], 16.0);
     assert_eq!(report["cells"][0]["output_tokens"], 7);
+}
+
+#[test]
+fn validation_separates_test_failures_from_new_api_compile_errors() {
+    use eval::ValidationStatus::{CompileFailure, Passed, TestFailure};
+    let cases = [
+        ("pub fn answer() -> u32 { 0 }", "pub fn answer() -> u32 { 1 }",
+         "assert_eq!(validation_fixture::answer(), 1);", TestFailure),
+        ("pub fn answer() -> u32 { 0 }", "pub fn added() -> u32 { 1 }",
+         "assert_eq!(validation_fixture::added(), 1);", CompileFailure),
+        ("pub struct Options { pub n: u8 }", "pub struct Options { pub n: u8, pub strict: bool }",
+         "let x = validation_fixture::Options { n: 1, strict: true }; assert!(x.strict);", CompileFailure),
+        ("pub fn answer() -> u32 { 0 }", "pub fn answer(n: u32) -> u32 { n }",
+         "assert_eq!(validation_fixture::answer(1), 1);", CompileFailure),
+    ];
+    for (base, fixed, assertion, expected) in cases {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname=\"validation-fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n").unwrap();
+        fs::write(repo.join("src/lib.rs"), base).unwrap();
+        fs::write(repo.join("tests/contract.rs"), "#[test] fn contract() {}\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        fs::write(repo.join("src/lib.rs"), fixed).unwrap();
+        fs::write(repo.join("tests/contract.rs"), format!("#[test] fn contract() {{ {assertion} }}\n")).unwrap();
+        git(&repo, &["commit", "-qam", "change"]);
+        let mut task = eval::mine(&repo, &eval::MineOpts { limit: 5, max_code_lines: 100 }).unwrap().remove(0);
+        // Do not share the parent cargo test's target lock, including when tests run inside eval.
+        task.hidden.cmd = format!("cargo test -q --offline --test contract --target-dir {} 2>&1", d.path().join("build").display());
+        task.timeout = 30;
+        let result = eval::validate_detailed(&task, &d.path().join("scratch")).unwrap();
+        assert_eq!(result.base.status, expected, "{}", result.base.output);
+        assert_eq!(result.fixed.status, Passed, "{}", result.fixed.output);
+        assert_eq!(result.accepted(), expected == TestFailure);
+        assert_eq!(result.reason(), if expected == TestFailure { "accepted" } else { "base_compile_failure" });
+        if expected == CompileFailure {
+            assert!(result.base.command.contains("--no-run"));
+            assert!(result.base.output.contains("error[E"));
+        }
+    }
+}
+
+#[test]
+fn miner_orders_small_changes_first_and_records_their_size() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("a.py"), "value = 0\n").unwrap();
+    fs::write(repo.join("b.py"), "value = 0\n").unwrap();
+    fs::write(repo.join("tests/test_a.py"), "import a\n").unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    fs::write(repo.join("a.py"), "value = 1\n").unwrap();
+    fs::write(repo.join("tests/test_a.py"), "import a\nassert a.value == 1\n").unwrap();
+    git(&repo, &["commit", "-qam", "small"]);
+    fs::write(repo.join("a.py"), "value = 2\n").unwrap();
+    fs::write(repo.join("b.py"), "value = 1\n").unwrap();
+    fs::write(repo.join("tests/test_a.py"), "import a, b\nassert a.value == 2\nassert b.value == 1\n").unwrap();
+    git(&repo, &["commit", "-qam", "large"]);
+    let ts = eval::mine(&repo, &eval::MineOpts { limit: 10, max_code_lines: 100 }).unwrap();
+    assert_eq!(ts.len(), 2);
+    assert!(ts[0].prompt.starts_with("small"));
+    assert!(ts[1].prompt.starts_with("large"));
+    let a = ts[0].change.as_ref().unwrap();
+    let b = ts[1].change.as_ref().unwrap();
+    assert_eq!((a.files, a.hunks, a.code_files, a.code_hunks, a.code_lines), (2, 2, 1, 1, 2));
+    assert_eq!((b.files, b.hunks, b.code_files, b.code_hunks), (3, 3, 2, 2));
+}
+
+#[test]
+fn validation_rejects_missing_tools_and_python_collection_errors() {
+    let d = tempfile::tempdir().unwrap();
+    // Reuse a sound mined task; replace just the evaluator to distinguish non-test failures.
+    let repo = d.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("calc.py"), "value = 0\n").unwrap();
+    fs::write(repo.join("test_calc.py"), "import calc\n").unwrap();
+    git(&repo, &["init", "-q"]); git(&repo, &["add", "-A"]); git(&repo, &["commit", "-qm", "base"]);
+    fs::write(repo.join("calc.py"), "value = 1\n").unwrap();
+    fs::write(repo.join("test_calc.py"), "import nonexistent_api\n").unwrap();
+    git(&repo, &["commit", "-qam", "change"]);
+    let mut t = eval::mine(&repo, &eval::MineOpts { limit: 10, max_code_lines: 100 }).unwrap().remove(0);
+    t.hidden.cmd = "python3 test_calc.py 2>&1".into();
+    let result = eval::validate_detailed(&t, &d.path().join("scratch")).unwrap();
+    assert_eq!(result.base.status, eval::ValidationStatus::CompileFailure);
+    assert!(!result.accepted());
+    t.hidden.cmd = "rune_nonexistent_evaluator_20261112".into();
+    let result = eval::validate_detailed(&t, &d.path().join("scratch")).unwrap();
+    assert_eq!(result.base.status, eval::ValidationStatus::InfrastructureFailure);
+    assert!(!result.accepted());
 }

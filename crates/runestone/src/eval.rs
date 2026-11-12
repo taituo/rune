@@ -39,6 +39,18 @@ pub struct Task {
     /// Approaches for search mode; a generic set when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hypotheses: Vec<String>,
+    /// Size of the source commit; absent for hand-authored and older task files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeSize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangeSize {
+    pub files: usize,
+    pub hunks: usize,
+    pub code_files: usize,
+    pub code_hunks: usize,
+    pub code_lines: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -80,6 +92,9 @@ impl Task {
         if t.name.is_empty() || t.prompt.is_empty() || t.hidden.cmd.is_empty() {
             bail!("{}: name, prompt and hidden.cmd are required", path.display());
         }
+        if t.max_steps == 0 || t.timeout == 0 {
+            bail!("{}: max_steps and timeout must be positive", path.display());
+        }
         if t.hidden.commit.is_some() != !t.hidden.paths.is_empty() {
             bail!("{}: hidden.commit and hidden.paths go together", path.display());
         }
@@ -99,6 +114,17 @@ impl Task {
                 let st = Command::new("tar").arg("-x").arg("-C").arg(dir).stdin(archive.stdout.take().unwrap()).status()?;
                 if !archive.wait()?.success() || !st.success() {
                     bail!("git archive {base} of {} failed", self.repo.display());
+                }
+                // git archive keeps historical mtimes. With a shared Cargo target directory, a
+                // different checkout can otherwise look older than a cached library of the same
+                // package (even when its contents changed). Keep dependencies cached, but make
+                // freshly materialized source files fresh too. Never follow archive symlinks.
+                let now = std::time::SystemTime::now();
+                for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        std::fs::File::open(entry.path())?.set_modified(now)?;
+                    }
                 }
             }
             None => copy_dir(&self.repo, dir)?,
@@ -253,15 +279,22 @@ pub fn mine(repo: &Path, opts: &MineOpts) -> Result<Vec<Task>> {
             continue; // root commit
         }
         let mut tests = Vec::new();
+        let mut code_paths = Vec::new();
+        let mut files = 0;
+        let present = git_out(&root, &["show", "--format=", "--no-renames", "--name-only", "--diff-filter=AM", sha])?;
         let mut code_lines = 0u64;
         let mut has_code = false;
-        for l in git_out(&root, &["show", "--format=", "--numstat", "--diff-filter=AM", sha])?.lines() {
+        for l in git_out(&root, &["show", "--format=", "--no-renames", "--numstat", sha])?.lines() {
             let mut f = l.split('\t');
             let (Some(a), Some(d), Some(p)) = (f.next(), f.next(), f.next()) else { continue };
+            files += 1;
             if is_test_path(p) && is_code_path(p) {
-                tests.push(p.to_string());
+                if present.lines().any(|f| f == p) {
+                    tests.push(p.to_string());
+                }
             } else if is_code_path(p) {
                 has_code = true;
+                code_paths.push(p.to_string());
                 code_lines += a.parse::<u64>().unwrap_or(0) + d.parse::<u64>().unwrap_or(0);
             }
         }
@@ -271,6 +304,17 @@ pub fn mine(repo: &Path, opts: &MineOpts) -> Result<Vec<Task>> {
         let Some(cmd) = hidden_cmd(&root, &tests) else { continue };
         let msg = git_out(&root, &["log", "-1", "--format=%B", sha])?;
         let parent = git_out(&root, &["rev-parse", &format!("{sha}^")])?.trim().to_string();
+        let diff = git_out(&root, &["show", "--format=", "--no-renames", "--unified=0", sha])?;
+        let mut args = vec!["show", "--format=", "--no-renames", "--unified=0", sha, "--"];
+        args.extend(code_paths.iter().map(String::as_str));
+        let code_diff = git_out(&root, &args)?;
+        let change = ChangeSize {
+            files,
+            hunks: diff.lines().filter(|l| l.starts_with("@@ ")).count(),
+            code_files: code_paths.len(),
+            code_hunks: code_diff.lines().filter(|l| l.starts_with("@@ ")).count(),
+            code_lines,
+        };
         tasks.push(Task {
             name: format!("{name}-{}", &sha[..8]),
             repo: root.clone(),
@@ -281,29 +325,145 @@ pub fn mine(repo: &Path, opts: &MineOpts) -> Result<Vec<Task>> {
             timeout: default_timeout(),
             max_steps: default_steps(),
             hypotheses: Vec::new(),
+            change: Some(change),
         });
     }
+    tasks.sort_by(|a, b| {
+        let key = |t: &Task| {
+            let c = t.change.as_ref().expect("mined task size");
+            (c.files, c.hunks, c.code_lines)
+        };
+        key(a).cmp(&key(b)).then(a.name.cmp(&b.name))
+    });
     Ok(tasks)
 }
 
-/// Is the task sound? Its hidden tests must fail at the base (else there is nothing to do) and pass at the
-/// commit they came from (else the tests or their command are broken). Returns (fails_at_base,
-/// passes_at_commit). Only for mined tasks (hidden.commit set).
-pub fn validate(task: &Task, scratch: &Path) -> Result<(bool, bool)> {
+/// Distinguishes an executable regression test from a contract that cannot even build.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationStatus {
+    Passed,
+    TestFailure,
+    CompileFailure,
+    InfrastructureFailure,
+    TimedOut,
+}
+
+impl ValidationStatus {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::TestFailure => "test_failure",
+            Self::CompileFailure => "compile_failure",
+            Self::InfrastructureFailure => "infrastructure_failure",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationStage {
+    pub status: ValidationStatus,
+    pub command: String,
+    pub exit: i64,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Validation {
+    pub base: ValidationStage,
+    pub fixed: ValidationStage,
+}
+
+impl Validation {
+    pub fn accepted(&self) -> bool {
+        self.base.status == ValidationStatus::TestFailure && self.fixed.status == ValidationStatus::Passed
+    }
+
+    pub fn reason(&self) -> String {
+        if self.accepted() {
+            return "accepted".into();
+        }
+        let mut reasons = Vec::new();
+        if self.base.status != ValidationStatus::TestFailure {
+            reasons.push(if self.base.status == ValidationStatus::Passed {
+                "base_already_passes".into()
+            } else {
+                format!("base_{}", self.base.status.name())
+            });
+        }
+        if self.fixed.status != ValidationStatus::Passed {
+            reasons.push(format!("fixed_{}", self.fixed.status.name()));
+        }
+        reasons.join("; ")
+    }
+}
+
+// The miner emits direct cargo test commands joined by &&. Preserve all target/package/feature flags
+// (including an explicit --target-dir), but first build the very same tests without running them.
+fn compilation_command(cmd: &str) -> Option<String> {
+    let parts: Vec<_> = cmd.split(" && ").collect();
+    if !parts.iter().all(|p| p.starts_with("cargo test ") || *p == "cargo test") {
+        return None;
+    }
+    Some(parts.iter().map(|p| format!("{} --no-run 2>&1", p.strip_suffix(" 2>&1").unwrap_or(p))).collect::<Vec<_>>().join(" && "))
+}
+
+fn validation_stage(command: &str, exit: i64, output: &str, building: bool) -> ValidationStage {
+    let compile_error = ["error[E", "could not compile", "SyntaxError", "IndentationError", "ImportError", "ModuleNotFoundError", "ERROR collecting", "error TS"]
+        .iter().any(|s| output.contains(s));
+    let test_failure = checks::parse(output, exit).failed > 0
+        || output.contains("test result: FAILED") || output.contains("AssertionError") || output.contains("FAIL:");
+    let status = if exit == -2 {
+        ValidationStatus::TimedOut
+    } else if exit == 0 {
+        ValidationStatus::Passed
+    } else if building || compile_error {
+        ValidationStatus::CompileFailure
+    } else if test_failure {
+        ValidationStatus::TestFailure
+    } else {
+        ValidationStatus::InfrastructureFailure
+    };
+    let mut kept: String = output.chars().take(12_000).collect();
+    if kept.len() < output.len() {
+        kept.push_str("\n[validation output truncated]");
+    }
+    ValidationStage { status, command: command.into(), exit, output: kept }
+}
+
+/// Hidden tests must compile at the base, fail as tests there, and pass at the source commit.
+/// Timeouts, missing tools/dependencies, collection errors and API/compilation failures are rejected.
+pub fn validate_detailed(task: &Task, scratch: &Path) -> Result<Validation> {
     let commit = task.hidden.commit.clone().context("validate needs a mined task (hidden.commit)")?;
     let timeout = Duration::from_secs(task.timeout);
-    let mut green = Vec::new();
+    let mut stages = Vec::new();
     for (i, base) in [task.base.clone(), Some(commit)].into_iter().enumerate() {
         let dir = scratch.join(format!("{}.{i}", task.name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        Task { base, ..task.clone() }.materialize(&dir)?;
-        task.apply_hidden(&dir)?;
-        let (exit, _, _) = checks::exec(&dir, &task.hidden.cmd, timeout)?;
-        green.push(exit == 0);
+        let result = (|| -> Result<ValidationStage> {
+            Task { base, ..task.clone() }.materialize(&dir)?;
+            task.apply_hidden(&dir)?;
+            if let Some(cmd) = compilation_command(&task.hidden.cmd) {
+                let (exit, out, _) = checks::exec(&dir, &cmd, timeout)?;
+                if exit != 0 {
+                    return Ok(validation_stage(&cmd, exit, &out, true));
+                }
+            }
+            let (exit, out, _) = checks::exec(&dir, &task.hidden.cmd, timeout)?;
+            Ok(validation_stage(&task.hidden.cmd, exit, &out, false))
+        })();
         let _ = std::fs::remove_dir_all(&dir);
+        stages.push(result?);
     }
-    Ok((!green[0], green[1]))
+    Ok(Validation { base: stages.remove(0), fixed: stages.remove(0) })
+}
+
+/// Backwards-compatible summary: the first bool means a genuine test failure, not a build error.
+pub fn validate(task: &Task, scratch: &Path) -> Result<(bool, bool)> {
+    let v = validate_detailed(task, scratch)?;
+    Ok((v.base.status == ValidationStatus::TestFailure, v.fixed.status == ValidationStatus::Passed))
 }
 
 // ---------------------------------------------------------------- runner

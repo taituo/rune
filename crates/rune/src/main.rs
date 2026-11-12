@@ -235,6 +235,9 @@ enum EvalCmd {
         /// Keep only tasks whose hidden tests fail at the base and pass at the commit (runs them twice)
         #[arg(long)]
         validate: bool,
+        /// Calls per mined task; edit max_steps in an individual task JSON to override
+        #[arg(long, default_value_t = 40)]
+        max_steps: usize,
         /// Parallel validations
         #[arg(long, default_value_t = 2)]
         jobs: usize,
@@ -299,37 +302,65 @@ fn eval_cmd(cmd: &EvalCmd) -> Result<()> {
         std::env::set_var("CARGO_TARGET_DIR", runestone::engine::rune_home().join("cache/cargo-target"));
     }
     match cmd {
-        EvalCmd::Mine { repo, out, limit, max_code_lines, validate, jobs } => {
+        EvalCmd::Mine { repo, out, limit, max_code_lines, validate, jobs, max_steps } => {
             let mut tasks = eval::mine(repo, &eval::MineOpts { limit: *limit, max_code_lines: *max_code_lines })?;
+            if *max_steps == 0 {
+                bail!("--max-steps must be positive");
+            }
+            for task in &mut tasks {
+                task.max_steps = *max_steps;
+            }
+            let mut validation_records = Vec::new();
             if *validate {
                 let scratch = runestone::engine::rune_home().join("tmp/validate");
                 std::fs::create_dir_all(&scratch)?;
-                let queue = std::sync::Mutex::new(tasks.iter());
+                let queue = std::sync::Mutex::new(tasks.iter().enumerate());
+                let records = std::sync::Mutex::new(Vec::new());
                 let keep = std::sync::Mutex::new(std::collections::HashSet::new());
                 std::thread::scope(|s| {
                     for _ in 0..(*jobs).max(1) {
                         s.spawn(|| loop {
                             let next = queue.lock().unwrap().next();
-                            let Some(t) = next else { break };
-                            match eval::validate(t, &scratch) {
-                                Ok((true, true)) => {
-                                    keep.lock().unwrap().insert(t.name.clone());
+                            let Some((rank, t)) = next else { break };
+                            let record = match eval::validate_detailed(t, &scratch) {
+                                Ok(v) => {
+                                    if v.accepted() {
+                                        keep.lock().unwrap().insert(t.name.clone());
+                                    } else {
+                                        eprintln!("drop {}: {}", t.name, v.reason());
+                                    }
+                                    json!({ "task": t.name, "change": t.change, "accepted": v.accepted(), "reason": v.reason(), "validation": v })
                                 }
-                                Ok((fails, passes)) => eprintln!(
-                                    "drop {}: hidden tests {} at the base, {} at the commit",
-                                    t.name,
-                                    if fails { "fail" } else { "already pass" },
-                                    if passes { "pass" } else { "fail" }
-                                ),
-                                Err(e) => eprintln!("drop {}: {e:#}", t.name),
-                            }
+                                Err(e) => {
+                                    eprintln!("drop {}: {e:#}", t.name);
+                                    json!({ "task": t.name, "change": t.change, "accepted": false, "reason": "validation_error", "error": format!("{e:#}") })
+                                }
+                            };
+                            records.lock().unwrap().push((rank, record));
                         });
                     }
                 });
+                let mut records = records.into_inner().unwrap();
+                records.sort_by_key(|(rank, _)| *rank);
+                validation_records = records.into_iter().map(|(_, record)| record).collect::<Vec<_>>();
                 let keep = keep.into_inner().unwrap();
                 tasks.retain(|t| keep.contains(&t.name));
             }
             std::fs::create_dir_all(out)?;
+            if *validate {
+                let report = out.with_extension("validation.json");
+                // A previously accepted candidate must not survive a later rejection in this OUT.
+                for record in &validation_records {
+                    if record["accepted"] == false {
+                        let path = out.join(format!("{}.json", record["task"].as_str().unwrap()));
+                        if path.exists() {
+                            std::fs::remove_file(path)?;
+                        }
+                    }
+                }
+                std::fs::write(&report, serde_json::to_vec_pretty(&validation_records)?)?;
+                eprintln!("validation details: {}", report.display());
+            }
             for t in &tasks {
                 std::fs::write(out.join(format!("{}.json", t.name)), serde_json::to_string_pretty(t)? + "\n")?;
                 println!("{}  {}", t.name, t.prompt.lines().next().unwrap_or(""));
