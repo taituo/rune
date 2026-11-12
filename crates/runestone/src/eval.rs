@@ -708,12 +708,6 @@ fn attempt(task: &Task, mode: Mode, run: usize, opts: &RunOpts, providers: &Prov
                     max_steps: task.max_steps,
                     checks,
                 };
-                // A one-request eval has no previous turn to establish the best checked world.
-                // Seed the actual base before editing so rollback can restore it and the model
-                // receives baseline failures, rather than treating its first bad edit as best.
-                if s.checks.is_some() {
-                    s.run_check()?;
-                }
                 let r = s.turn(&task.prompt)?;
                 res.stop = r.stop;
             }

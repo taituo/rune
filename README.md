@@ -152,6 +152,18 @@ rollback. Initially red tasks can therefore retain partial improvements. Passing
 counts are only a heuristic for a stable suite, not proof of quality when tests change.
 Fresh and cached checks use the same comparison policy.
 
+Automatic rollback candidates belong to the current user request only. Rune checks
+that request's current world before the first model call, so even its first edit can
+return to that baseline without undoing an earlier request's agent work. Check
+compatibility requires the exact command, timeout, and comparison-policy version.
+Changing any of these starts a new contiguous comparison period from the current
+world, including on resume; switching back does not revive earlier candidates.
+Older checks without this metadata are not automatic targets. Check cadence and
+rollback threshold control when checks/restoration happen, not score compatibility.
+Explicit historical rewind remains available. Automatic recovery still uses the
+keep-human merge, refuses to cross recorded external actions, and is limited to
+three rollbacks per request.
+
 ## Known limits
 
 - Snapshots scan (`add -A`). Overlay write-capture slots in behind `World::snapshot()`.

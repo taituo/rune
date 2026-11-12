@@ -274,12 +274,18 @@ impl<'a> Session<'a> {
         let tmp = self.eng.home.join("tmp");
         self.eng.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
         let _cancel = super::cancel::install(self.eng.cancel.clone());
+        // Each request and each contiguous check policy starts from its own current world.
+        // Old records without policy metadata are deliberately not rollback candidates.
+        let chain = self.chain()?;
+        if self.checks.is_some() && current_task(&chain).is_some() && self.current_check(&chain).is_none() {
+            self.run_check()?;
+        }
         let mut since_check = 0usize; // file-changing calls since the last check
         // Reconstruct pending edits on resume, rather than forgetting an interrupted check.
         let mut dirty = if self.checks.is_some() {
             let chain = self.chain()?;
             let tree = self.eng.world.snapshot()?;
-            chain.iter().rev().find(|e| e.kind == "check").and_then(Event::tree) != Some(tree.as_str())
+            self.current_check(&chain).and_then(Event::tree) != Some(tree.as_str())
         } else { false };
         let mut usage = Usage::default();
         for step in 1..=self.max_steps {
@@ -338,7 +344,7 @@ impl<'a> Session<'a> {
                         continue; // failed-check feedback or the restored world needs another step
                     }
                 }
-                if self.checks.is_some() && self.chain()?.iter().rev().find(|e| e.kind == "check")
+                if self.checks.is_some() && self.current_check(&self.chain()?)
                     .is_some_and(|e| e.body["score"]["green"] == false)
                 {
                     continue; // final check feedback is in the next exact rendered request
@@ -499,6 +505,22 @@ impl<'a> Session<'a> {
         Ok(!crate::engine::changes(&post).is_empty())
     }
 
+    fn check_policy(&self) -> Value {
+        match &self.checks {
+            Some(c) => json!({ "cmd": c.cmd, "timeout_ms": c.timeout.as_millis(), "comparison": "acceptance-progress-v1" }),
+            None => Value::Null,
+        }
+    }
+
+    fn compatible_check(&self, e: &Event, task: &str) -> bool {
+        e.kind == "check" && e.str("task") == Some(task) && e.body["policy"] == self.check_policy()
+    }
+
+    fn current_check<'b>(&self, chain: &'b [Event]) -> Option<&'b Event> {
+        let (_, task) = current_task(chain)?;
+        chain.iter().rev().find(|e| e.kind == "check").filter(|e| self.compatible_check(e, &task))
+    }
+
     /// Check the current world and record the result. Returns true when it triggered a rollback.
     pub fn run_check(&mut self) -> Result<bool> {
         Ok(self.run_check_outcome()?.rolled_back)
@@ -509,7 +531,7 @@ impl<'a> Session<'a> {
         let chain = self.chain()?;
         let tree = self.eng.world.snapshot()?;
         let res = crate::checks::run(self.eng, &tree, &cfg.cmd, cfg.timeout)?;
-        let prev = chain.iter().rev().find(|e| e.kind == "check");
+        let prev = self.current_check(&chain);
         let prev_value = prev.and_then(|p| p.body["score"]["value"].as_f64());
         let prev_green = prev.and_then(|p| p.body["score"]["green"].as_bool());
         let sc = &res.score;
@@ -527,6 +549,7 @@ impl<'a> Session<'a> {
         };
         let mut body = json!({
             "cmd": cfg.cmd, "exit": res.exit, "score": sc, "cached": res.cached,
+            "task": current_task(&chain).map(|(_, task)| task), "policy": self.check_policy(),
             "duration_ms": res.duration_ms, "output": res.tail,
         });
         if let Some(n) = &note {
@@ -541,12 +564,16 @@ impl<'a> Session<'a> {
     /// Restore the best checked state when the last `n` checks were all worse than it.
     fn maybe_rollback(&mut self, n: usize) -> Result<bool> {
         let chain = self.chain()?;
-        let scores: Vec<(usize, crate::checks::Score)> = chain
+        let Some((_, task)) = current_task(&chain) else { return Ok(false) };
+        let mut scores: Vec<(usize, crate::checks::Score)> = chain
             .iter()
             .enumerate()
+            .rev()
             .filter(|(_, e)| e.kind == "check")
+            .take_while(|(_, e)| self.compatible_check(e, &task))
             .filter_map(|(i, e)| serde_json::from_value(e.body["score"].clone()).ok().map(|score| (i, score)))
             .collect();
+        scores.reverse();
         // Acceptance outranks progress; on ties keep the latest state.
         let Some((best_idx, best)) = scores.iter().fold(None, |acc: Option<&(usize, crate::checks::Score)>, x| match acc {
             Some(a) if a.1.compare(&x.1).is_gt() => Some(a),
@@ -558,7 +585,6 @@ impl<'a> Session<'a> {
         if streak < n {
             return Ok(false);
         }
-        let Some((_, task)) = current_task(&chain) else { return Ok(false) };
         let done = self
             .eng
             .lineage(&self.branch)?

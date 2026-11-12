@@ -132,7 +132,7 @@ fn no_rollback_without_a_regression() {
     s.turn("go").unwrap();
     let lin = eng.lineage(&b).unwrap();
     assert!(!lin.iter().any(|e| e.kind == "world.rewind"));
-    assert_eq!(lin.iter().filter(|e| e.kind == "check").count(), 2);
+    assert_eq!(lin.iter().filter(|e| e.kind == "check").count(), 3);
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn step_limit_checks_the_last_edit_and_can_roll_it_back() {
             perm: Permission::Dry, max_steps: 2,
             checks: Some(Checks {cmd:SCORE_SH.into(), every:5, rollback_after, timeout:Duration::from_secs(30)}),
         };
-        session.run_check().unwrap(); // isolate final-check behavior from baseline initialization
+        // The task itself seeds its baseline before the first model call.
         let result = session.turn("try a change").unwrap();
         assert_eq!(result.stop, "max_steps");
         assert_eq!(provider.requests.borrow().len(), 2, "checking must not buy another model call");
@@ -292,7 +292,6 @@ fn green_to_red_rolls_back_even_with_more_passing_tests_fresh_or_cached() {
             let script=Rc::new(Scripted::new(vec![msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),msg(vec![tool_use("regress","Write",json!({"file_path":"results.txt","content":bad}))]),msg(vec![text("restored")])]));
             let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:4,
                 checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
-            s.run_check().unwrap();
             assert_eq!(s.turn("preserve acceptance").unwrap().text,"restored");
             assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),good);
             let chain=eng.lineage(&b).unwrap();
@@ -319,9 +318,145 @@ fn initially_red_progress_and_explicit_trap_scores_keep_the_best_partial_state()
         ]));
         let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:4,
             checks:Some(Checks {cmd:cmd.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
-        s.run_check().unwrap();assert_eq!(s.turn("make progress").unwrap().stop,"max_steps");
+        assert_eq!(s.turn("make progress").unwrap().stop,"max_steps");
         assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),better);
         assert_eq!(eng.lineage(&b).unwrap().iter().filter(|e|e.kind=="world.rewind").count(),1);
         assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
     }
+}
+
+#[test]
+fn next_request_rollback_preserves_completed_agent_work_and_uses_its_own_baseline() {
+    let (_h,wt,eng)=setup();let b=eng.branch("s/two-requests");
+    Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+    let final_a="ok\nok\n";
+    let script=Rc::new(Scripted::new(vec![
+        msg(vec![tool_use("keep","Write",json!({"file_path":"completed.txt","content":"task A\n"}))]),
+        msg(vec![tool_use("high","Write",json!({"file_path":"results.txt","content":"ok\n".repeat(20)}))]),
+        msg(vec![tool_use("final","Write",json!({"file_path":"results.txt","content":final_a}))]),msg(vec![text("A complete")]),
+        msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),
+        msg(vec![tool_use("bad","Write",json!({"file_path":"results.txt","content":"bad\n"}))]),msg(vec![text("B restored")]),
+    ]));
+    let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:8,
+        checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:0,timeout:Duration::from_secs(30)})};
+    assert_eq!(s.turn("request A").unwrap().text,"A complete");
+    s.checks.as_mut().unwrap().rollback_after=1;
+    assert_eq!(s.turn("request B").unwrap().text,"B restored");
+    assert_eq!(fs::read_to_string(wt.path().join("completed.txt")).unwrap(),"task A\n");
+    assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),final_a);
+    let chain=eng.lineage(&b).unwrap();let rw=chain.iter().find(|e|e.kind=="world.rewind").unwrap();
+    let target=eng.store.get(rw.str("best").unwrap()).unwrap();
+    assert_eq!(target.body["task"],rw.body["task"]);
+    assert_eq!(target.body["score"]["passed"],2);
+    assert_eq!(eng.store.get(target.str("task").unwrap()).unwrap().body["prompt"],"request B");
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+}
+
+#[test]
+fn changing_command_or_timeout_on_resume_seeds_a_new_policy_baseline() {
+    for change_command in [true,false] {
+        let (_h,wt,eng)=setup();fs::write(wt.path().join("results.txt"),"ok\n".repeat(10)).unwrap();
+        let b=eng.branch("s/policy");Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+        let script=Rc::new(Scripted::new(vec![msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),
+            msg(vec![tool_use("progress","Write",json!({"file_path":"results.txt","content":"ok\n".repeat(5)}))])]));
+        let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script)),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:8,
+            checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:0,timeout:Duration::from_secs(30)})};
+        assert!(s.turn("same request, new policy later").is_err());
+        let cmd=if change_command {format!("# different command\n{SCORE_SH}")}else{SCORE_SH.into()};
+        s.checks=Some(Checks {cmd:cmd.clone(),every:1,rollback_after:1,timeout:Duration::from_secs(if change_command {30}else{31})});
+        s.provider=Box::new(Scripted::new(vec![msg(vec![tool_use("regress","Write",json!({"file_path":"results.txt","content":"ok\n".repeat(4)}))]),msg(vec![text("new baseline restored")])]));
+        assert_eq!(s.run_loop().unwrap().text,"new baseline restored");
+        assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),"ok\n".repeat(5));
+        let chain=eng.lineage(&b).unwrap();let rw=chain.iter().find(|e|e.kind=="world.rewind").unwrap();
+        let target=eng.store.get(rw.str("best").unwrap()).unwrap();
+        assert_eq!(target.body["cmd"],cmd);assert_eq!(target.body["score"]["passed"],5);
+        assert_eq!(target.body["policy"]["timeout_ms"],if change_command {30000}else{31000});
+        // Switching back must not revive the original ten-pass target either.
+        s.checks=Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)});
+        s.provider=Box::new(Scripted::new(vec![
+            msg(vec![tool_use("read-again","Read",json!({"file_path":"results.txt"}))]),
+            msg(vec![tool_use("regress-again","Write",json!({"file_path":"results.txt","content":"ok\n".repeat(3)}))]),msg(vec![text("restored again")]),
+        ]));
+        assert_eq!(s.run_loop().unwrap().text,"restored again");
+        assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),"ok\n".repeat(5));
+        let chain=eng.lineage(&b).unwrap();let rw=chain.iter().rev().find(|e|e.kind=="world.rewind").unwrap();
+        let target=eng.store.get(rw.str("best").unwrap()).unwrap();
+        assert_eq!(target.body["score"]["passed"],5);
+        assert_eq!(target.body["policy"]["timeout_ms"],30000);
+        assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+    }
+}
+
+#[test]
+fn automatic_rollback_is_limited_to_three_per_request() {
+    let (_h,wt,eng)=setup();fs::write(wt.path().join("results.txt"),"ok\n").unwrap();
+    let b=eng.branch("s/limit-three");Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+    let mut responses=vec![];
+    for i in 0..4 {
+        responses.push(msg(vec![tool_use(&format!("r{i}"),"Read",json!({"file_path":"results.txt"}))]));
+        responses.push(msg(vec![tool_use(&format!("w{i}"),"Write",json!({"file_path":"results.txt","content":"bad\n"}))]));
+    }
+    let script=Rc::new(Scripted::new(responses));
+    let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script.clone())),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:8,
+        checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
+    assert_eq!(s.turn("bounded retries").unwrap().stop,"max_steps");
+    let chain=eng.lineage(&b).unwrap();assert_eq!(chain.iter().filter(|e|e.kind=="world.rewind").count(),3);
+    assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),"bad\n");
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+}
+
+/// Inject an independent human edit, and optionally a recorded outside-world action,
+/// after the task baseline. No real network or external side effect is performed.
+struct InterleavedHuman {
+    script: Rc<Scripted>,
+    eng: Rc<Engine>,
+    branch: String,
+    external: bool,
+}
+impl runestone::agent::model::Provider for InterleavedHuman {
+    fn send(&self, body:&[u8], on:&mut dyn FnMut(runestone::agent::model::Delta))->anyhow::Result<Value> {
+        if self.script.requests.borrow().len()==1 {
+            fs::write(self.eng.world.worktree.join("human.txt"),"independent human work\n")?;
+            self.eng.record(&self.branch,"manual",json!({"author":"outside"}))?;
+            if self.external {
+                self.eng.record(&self.branch,"tool.pre",json!({"call":"outside-action","tool":"Bash","summary":"simulated external action","class":{"state":"irreversible","disclosure":"external"}}))?;
+            }
+        }
+        self.script.send(body,on)
+    }
+}
+
+#[test]
+fn task_scoped_rollback_keeps_human_edits_and_refuses_external_actions() {
+    for external in [false,true] {
+        let (_h,wt,eng)=setup();let eng=Rc::new(eng);
+        fs::write(wt.path().join("results.txt"),"ok\n").unwrap();
+        let b=eng.branch("s/guards");Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+        let script=Rc::new(Scripted::new(vec![msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),
+            msg(vec![tool_use("bad","Write",json!({"file_path":"results.txt","content":"bad\n"}))]),msg(vec![text("finished")])]));
+        let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(InterleavedHuman {script:script.clone(),eng:eng.clone(),branch:b.clone(),external}),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:3,
+            checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
+        let result=s.turn("safe recovery").unwrap();
+        assert_eq!(result.stop,if external {"max_steps"}else{"end_turn"});
+        assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(),if external {"bad\n"}else{"ok\n"});
+        assert_eq!(fs::read_to_string(wt.path().join("human.txt")).unwrap(),"independent human work\n");
+        assert_eq!(eng.lineage(&b).unwrap().iter().filter(|e|e.kind=="world.rewind").count(),usize::from(!external));
+        assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
+    }
+}
+
+#[test]
+fn legacy_checks_without_policy_metadata_are_not_automatic_targets() {
+    let (_h,wt,eng)=setup();fs::write(wt.path().join("results.txt"),"ok\n").unwrap();
+    let b=eng.branch("s/legacy");Session::spawn(&eng,&b,&Config::default(),"2026-11-12").unwrap();
+    let task=eng.record(&b,"turn.start",json!({"prompt":"resume legacy session"})).unwrap();
+    eng.record(&b,"check",json!({"task":task.id,"cmd":SCORE_SH,"score":{"green":true,"passed":100,"failed":0,"value":100.0}})).unwrap();
+    let script=Rc::new(Scripted::new(vec![msg(vec![tool_use("read","Read",json!({"file_path":"results.txt"}))]),
+        msg(vec![tool_use("bad","Write",json!({"file_path":"results.txt","content":"bad\n"}))]),msg(vec![text("restored")])]));
+    let mut s=Session {eng:&eng,branch:b.clone(),provider:Box::new(Shared(script)),ui:Box::new(Quiet),perm:Permission::Dry,max_steps:3,
+        checks:Some(Checks {cmd:SCORE_SH.into(),every:1,rollback_after:1,timeout:Duration::from_secs(30)})};
+    assert_eq!(s.run_loop().unwrap().text,"restored");
+    let chain=eng.lineage(&b).unwrap();let rw=chain.iter().find(|e|e.kind=="world.rewind").unwrap();
+    let target=eng.store.get(rw.str("best").unwrap()).unwrap();assert_eq!(target.body["score"]["passed"],1);
+    assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
 }
