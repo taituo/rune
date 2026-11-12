@@ -376,3 +376,29 @@ fn validation_rejects_a_reference_that_only_passes_sometimes() {
     assert_eq!(result.fixed_runs.iter().map(|r| r.status).collect::<Vec<_>>(), vec![eval::ValidationStatus::Passed, eval::ValidationStatus::TestFailure, eval::ValidationStatus::Passed]);
     assert_eq!(result.fixed.status, eval::ValidationStatus::TestFailure);
 }
+
+#[test]
+fn checks_and_rollback_record_the_base_before_the_first_model_call() {
+    let d = tempfile::tempdir().unwrap();
+    let ts = tasks(d.path());
+    let opts = RunOpts {
+        modes: vec![Mode::Checks, Mode::Rollback], runs: 1, jobs: 1,
+        out: d.path().join("out"), perm: Permission::Auto, config: Config::default(), search_width: 2,
+    };
+    let results = eval::run(&ts[..1], &opts, &|t, _, _, _| Ok(Box::new(script(&t.name)))).unwrap();
+    for result in results {
+        assert!(result.pass, "{}", result.hidden_tail);
+        let eng = runestone::Engine::open_in(&opts.out.join("home"), &result.worktree).unwrap();
+        let chain = eng.lineage(&result.branch).unwrap();
+        let check_positions: Vec<_> = chain.iter().enumerate().filter(|(_, e)| e.kind == "check").collect();
+        assert_eq!(check_positions.len(), 2, "base and final fix must both be checked");
+        assert_eq!(check_positions[0].1.body["score"]["green"], false);
+        assert_eq!(check_positions[1].1.body["score"]["green"], true);
+        let first_call = chain.iter().position(|e| e.kind == "model.call").unwrap();
+        assert!(check_positions[0].0 < first_call);
+        let request = eng.store.blob(chain[first_call].str("request").unwrap()).unwrap();
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.contains("Automatic check") && request.contains("failing"), "the model must see the actual baseline failure");
+        assert_eq!(result.steps, 3, "baseline checking costs no model call");
+    }
+}
