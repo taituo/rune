@@ -158,3 +158,33 @@ socket.create_connection(('1.1.1.1', 80), timeout=3)
     let (exit, _, _) = runestone::checks::exec(dir.path(), remote, std::time::Duration::from_secs(20)).unwrap();
     assert_ne!(exit, 0, "reached the network");
 }
+
+#[test]
+fn step_limit_checks_the_last_edit_and_can_roll_it_back() {
+    for rollback_after in [0, 1] {
+        let (_home, wt, eng) = setup();
+        fs::write(wt.path().join("results.txt"), "ok\nok\n").unwrap();
+        let b = eng.branch("s/limit");
+        Session::spawn(&eng, &b, &Config::default(), "2026-11-12").unwrap();
+        let provider = Rc::new(Scripted::new(vec![
+            msg(vec![tool_use("r", "Read", json!({"file_path":"results.txt"}))]),
+            msg(vec![tool_use("w", "Write", json!({"file_path":"results.txt", "content":"bad\nbad\n"}))]),
+        ]));
+        let mut session = Session {
+            eng: &eng, branch: b.clone(), provider: Box::new(Shared(provider.clone())), ui: Box::new(Quiet),
+            perm: Permission::Dry, max_steps: 2,
+            checks: Some(Checks {cmd:SCORE_SH.into(), every:5, rollback_after, timeout:Duration::from_secs(30)}),
+        };
+        session.run_check().unwrap(); // isolate final-check behavior from baseline initialization
+        let result = session.turn("try a change").unwrap();
+        assert_eq!(result.stop, "max_steps");
+        assert_eq!(provider.requests.borrow().len(), 2, "checking must not buy another model call");
+        let lineage = eng.lineage(&b).unwrap();
+        let checks: Vec<_> = lineage.iter().filter(|e| e.kind == "check").collect();
+        assert_eq!(checks.len(), 2, "the final dirty state must be checked below the every=5 threshold");
+        assert_eq!(checks[1].body["score"]["passed"], 0);
+        assert_eq!(lineage.iter().filter(|e| e.kind == "world.rewind").count(), usize::from(rollback_after > 0));
+        assert_eq!(fs::read_to_string(wt.path().join("results.txt")).unwrap(), if rollback_after > 0 {"ok\nok\n"} else {"bad\nbad\n"});
+        assert!(verify_requests(&eng, &b).unwrap().iter().all(|(_, ok)| *ok));
+    }
+}

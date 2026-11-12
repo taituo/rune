@@ -369,6 +369,11 @@ impl<'a> Session<'a> {
             }
         }
         self.eng.record(&self.branch, "turn.end", json!({ "stop": "max_steps" }))?;
+        // The step limit is a stable boundary too. Do not leave the last edits unchecked just
+        // because they did not reach check_every, and allow rollback without buying another call.
+        if dirty && self.checks.is_some() {
+            self.run_check()?;
+        }
         Ok(TurnResult { text: format!("Stopped after {} steps.", self.max_steps), steps: self.max_steps, stop: "max_steps".into(), usage })
     }
 
