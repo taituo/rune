@@ -222,3 +222,38 @@ fn validate_keeps_only_tasks_whose_tests_flip() {
     t.hidden.cmd = "true".into(); // passes everywhere: nothing to do at the base
     assert_eq!(eval::validate(&t, &scratch).unwrap(), (false, true));
 }
+
+
+/// A failed second request must not erase the usage of the completed first request.
+#[test]
+fn runner_keeps_usage_after_provider_error() {
+    struct FailAfterRead(AtomicUsize);
+    impl Provider for FailAfterRead {
+        fn send(&self, _: &[u8], _: &mut dyn FnMut(runestone::agent::model::Delta)) -> anyhow::Result<serde_json::Value> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                anyhow::bail!("intentional second-request failure");
+            }
+            let mut response = msg(vec![tool_use("read", "Read", json!({"file_path": "calc.py"}))]);
+            response["usage"] = json!({"input_tokens": 11, "cache_read_input_tokens": 5, "output_tokens": 7});
+            Ok(response)
+        }
+    }
+    let d = tempfile::tempdir().unwrap();
+    let ts = tasks(d.path());
+    let opts = RunOpts {
+        modes: vec![Mode::Plain, Mode::Checks, Mode::Rollback], runs: 1, jobs: 2,
+        out: d.path().join("out"), perm: Permission::Auto, config: Config::default(), search_width: 2,
+    };
+    let results = eval::run(&ts[..1], &opts, &|_, _, _, _| Ok(Box::new(FailAfterRead(AtomicUsize::new(0))))).unwrap();
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        assert!(result.error.as_deref().unwrap().contains("intentional second-request failure"));
+        assert!(!result.pass);
+        assert_eq!(result.hidden_exit, None);
+        assert_eq!((result.steps, result.input_tokens, result.cache_read_tokens, result.output_tokens), (1, 11, 5, 7));
+    }
+    eval::write_report(&opts.out, &results).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(opts.out.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["modes"][0]["mean_input_tokens"], 16.0);
+    assert_eq!(report["cells"][0]["output_tokens"], 7);
+}

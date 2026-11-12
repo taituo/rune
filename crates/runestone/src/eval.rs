@@ -472,50 +472,54 @@ fn attempt(task: &Task, mode: Mode, run: usize, opts: &RunOpts, providers: &Prov
     let timeout = Duration::from_secs(task.timeout);
     let visible = task.visible.clone().or_else(|| checks::detect(wt));
     let mut branches = vec![branch.clone()];
-    match mode {
-        Mode::Search => {
-            let hypotheses: Vec<String> = if task.hypotheses.is_empty() {
-                GENERIC_HYPOTHESES.iter().take(opts.search_width.max(1)).map(|s| s.to_string()).collect()
-            } else {
-                task.hypotheses.clone()
-            };
-            let spec = search::Spec {
-                prompt: task.prompt.clone(),
-                hypotheses,
-                visible: visible.clone(),
-                hidden: None, // selection must not see the tests it is scored on
-                max_steps: task.max_steps,
-                perm: opts.perm,
-                timeout,
-                keep_dirs: false,
-            };
-            let factory = |i: usize| providers(task, mode, run, i).expect("provider");
-            let r = search::run(&eng, &branch, &spec, &factory)?;
-            res.stop = match r.winner {
-                Some(w) => format!("winner {w} of {}", r.outcomes.len()),
-                None => format!("no winner of {}", r.outcomes.len()),
-            };
-            branches.extend(r.outcomes.iter().map(|o| o.branch.clone()));
+    // Keep the completed calls even when a later provider/tool/check fails.
+    let session_result = (|| -> Result<()> {
+        match mode {
+            Mode::Search => {
+                let hypotheses: Vec<String> = if task.hypotheses.is_empty() {
+                    GENERIC_HYPOTHESES.iter().take(opts.search_width.max(1)).map(|s| s.to_string()).collect()
+                } else {
+                    task.hypotheses.clone()
+                };
+                let spec = search::Spec {
+                    prompt: task.prompt.clone(),
+                    hypotheses,
+                    visible: visible.clone(),
+                    hidden: None, // selection must not see the tests it is scored on
+                    max_steps: task.max_steps,
+                    perm: opts.perm,
+                    timeout,
+                    keep_dirs: false,
+                };
+                let factory = |i: usize| providers(task, mode, run, i).expect("provider");
+                let r = search::run(&eng, &branch, &spec, &factory)?;
+                res.stop = match r.winner {
+                    Some(w) => format!("winner {w} of {}", r.outcomes.len()),
+                    None => format!("no winner of {}", r.outcomes.len()),
+                };
+                branches.extend(r.outcomes.iter().map(|o| o.branch.clone()));
+            }
+            _ => {
+                let checks = match (mode, &visible) {
+                    (Mode::Checks, Some(cmd)) => Some(Checks { cmd: cmd.clone(), every: 5, rollback_after: 0, timeout }),
+                    (Mode::Rollback, Some(cmd)) => Some(Checks { cmd: cmd.clone(), every: 5, rollback_after: 2, timeout }),
+                    _ => None,
+                };
+                let mut s = Session {
+                    eng: &eng,
+                    branch: branch.clone(),
+                    provider: providers(task, mode, run, 0)?,
+                    ui: Box::new(Quiet),
+                    perm: opts.perm,
+                    max_steps: task.max_steps,
+                    checks,
+                };
+                let r = s.turn(&task.prompt)?;
+                res.stop = r.stop;
+            }
         }
-        _ => {
-            let checks = match (mode, &visible) {
-                (Mode::Checks, Some(cmd)) => Some(Checks { cmd: cmd.clone(), every: 5, rollback_after: 0, timeout }),
-                (Mode::Rollback, Some(cmd)) => Some(Checks { cmd: cmd.clone(), every: 5, rollback_after: 2, timeout }),
-                _ => None,
-            };
-            let mut s = Session {
-                eng: &eng,
-                branch: branch.clone(),
-                provider: providers(task, mode, run, 0)?,
-                ui: Box::new(Quiet),
-                perm: opts.perm,
-                max_steps: task.max_steps,
-                checks,
-            };
-            let r = s.turn(&task.prompt)?;
-            res.stop = r.stop;
-        }
-    }
+        Ok(())
+    })();
     // Totals over every branch the cell used (search attempts included), each event once.
     let mut seen = HashSet::new();
     for b in &branches {
@@ -536,6 +540,7 @@ fn attempt(task: &Task, mode: Mode, run: usize, opts: &RunOpts, providers: &Prov
             }
         }
     }
+    session_result?;
     // Score: the final tree with the hidden tests laid over it, in a separate directory.
     let tree = eng.world.snapshot()?;
     let scored = wt.with_extension("scored");
