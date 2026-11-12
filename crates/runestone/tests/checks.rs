@@ -460,3 +460,17 @@ fn legacy_checks_without_policy_metadata_are_not_automatic_targets() {
     let target=eng.store.get(rw.str("best").unwrap()).unwrap();assert_eq!(target.body["score"]["passed"],1);
     assert!(verify_requests(&eng,&b).unwrap().iter().all(|(_,ok)|*ok));
 }
+
+#[test]
+fn changing_timeout_cannot_reuse_an_incompatible_cached_check() {
+    let (_h,_wt,eng)=setup();let tree=eng.world.snapshot().unwrap();
+    let cmd="sleep 0.05; echo '1 passed, 0 failed'";
+    let short=checks::run(&eng,&tree,cmd,Duration::from_millis(1)).unwrap();
+    assert_eq!(short.exit,-2);assert!(!short.cached);
+    let long=checks::run(&eng,&tree,cmd,Duration::from_secs(5)).unwrap();
+    assert!(long.score.green && !long.cached,"{long:?}");
+    let cached=checks::run(&eng,&tree,cmd,Duration::from_secs(5)).unwrap();
+    assert!(cached.cached);assert_eq!(cached.score,long.score);
+    let short_again=checks::run(&eng,&tree,cmd,Duration::from_millis(1)).unwrap();
+    assert!(short_again.cached);assert_eq!(short_again.exit,-2);
+}

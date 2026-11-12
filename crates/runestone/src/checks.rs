@@ -2,7 +2,7 @@
 //!
 //! A check runs in a long-lived per-worktree workspace that is moved to the checked tree by rewriting
 //! only changed files; ignored build output stays, so incremental builds stay warm. It runs without
-//! network when the machine allows. Results are keyed by (tree, command): a world is never checked twice.
+//! network when the machine allows. Results are keyed by (tree, command, timeout): compatible checks reuse results.
 
 use crate::engine::Engine;
 use anyhow::Result;
@@ -118,7 +118,7 @@ pub fn parse(output: &str, exit: i64) -> Score {
 
 pub fn run(eng: &Engine, tree: &str, cmd: &str, timeout: Duration) -> Result<CheckResult> {
     // Results produced with the old shared Cargo target may have run another tree's binary.
-    let cache_cmd = format!("workspace-target-v1:{cmd}");
+    let cache_cmd = format!("workspace-target-v1:timeout-ns={}:{cmd}", timeout.as_nanos());
     if let Some((exit, out)) = eng.store.result(tree, &cache_cmd)? {
         return Ok(CheckResult {
             cmd: cmd.into(),
