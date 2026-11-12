@@ -373,11 +373,15 @@ pub struct ValidationStage {
 pub struct Validation {
     pub base: ValidationStage,
     pub fixed: ValidationStage,
+    pub base_runs: Vec<ValidationStage>,
+    pub fixed_runs: Vec<ValidationStage>,
 }
 
 impl Validation {
     pub fn accepted(&self) -> bool {
-        self.base.status == ValidationStatus::TestFailure && self.fixed.status == ValidationStatus::Passed
+        !self.base_runs.is_empty() && !self.fixed_runs.is_empty()
+            && self.base_runs.iter().all(|r| r.status == ValidationStatus::TestFailure)
+            && self.fixed_runs.iter().all(|r| r.status == ValidationStatus::Passed)
     }
 
     pub fn reason(&self) -> String {
@@ -385,14 +389,18 @@ impl Validation {
             return "accepted".into();
         }
         let mut reasons = Vec::new();
-        if self.base.status != ValidationStatus::TestFailure {
+        if self.base_runs.iter().any(|r| r.status != self.base_runs[0].status) {
+            reasons.push("base_inconsistent".into());
+        } else if self.base.status != ValidationStatus::TestFailure {
             reasons.push(if self.base.status == ValidationStatus::Passed {
                 "base_already_passes".into()
             } else {
                 format!("base_{}", self.base.status.name())
             });
         }
-        if self.fixed.status != ValidationStatus::Passed {
+        if self.fixed_runs.iter().any(|r| r.status != self.fixed_runs[0].status) {
+            reasons.push("fixed_inconsistent".into());
+        } else if self.fixed.status != ValidationStatus::Passed {
             reasons.push(format!("fixed_{}", self.fixed.status.name()));
         }
         reasons.join("; ")
@@ -435,29 +443,50 @@ fn validation_stage(command: &str, exit: i64, output: &str, building: bool) -> V
 /// Hidden tests must compile at the base, fail as tests there, and pass at the source commit.
 /// Timeouts, missing tools/dependencies, collection errors and API/compilation failures are rejected.
 pub fn validate_detailed(task: &Task, scratch: &Path) -> Result<Validation> {
+    validate_repeated(task, scratch, 3)
+}
+
+/// Require a repeatable test failure at the base and repeatable success at the reference commit.
+/// A single lucky pass of a reference with a race is not enough to make a fair task.
+pub fn validate_repeated(task: &Task, scratch: &Path, runs: usize) -> Result<Validation> {
+    if runs == 0 {
+        bail!("validation runs must be positive");
+    }
     let commit = task.hidden.commit.clone().context("validate needs a mined task (hidden.commit)")?;
     let timeout = Duration::from_secs(task.timeout);
-    let mut stages = Vec::new();
+    let mut phases = Vec::new();
     for (i, base) in [task.base.clone(), Some(commit)].into_iter().enumerate() {
-        let dir = scratch.join(format!("{}.{i}", task.name));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let result = (|| -> Result<ValidationStage> {
-            Task { base, ..task.clone() }.materialize(&dir)?;
-            task.apply_hidden(&dir)?;
-            if let Some(cmd) = compilation_command(&task.hidden.cmd) {
-                let (exit, out, _) = checks::exec(&dir, &cmd, timeout)?;
-                if exit != 0 {
-                    return Ok(validation_stage(&cmd, exit, &out, true));
+        let mut stages = Vec::new();
+        for attempt in 0..runs {
+            // Fresh source and test state for every repetition; the Cargo dependency cache can stay.
+            let dir = scratch.join(format!("{}.{i}.{attempt}", task.name));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            let result = (|| -> Result<ValidationStage> {
+                Task { base: base.clone(), ..task.clone() }.materialize(&dir)?;
+                task.apply_hidden(&dir)?;
+                if let Some(cmd) = compilation_command(&task.hidden.cmd) {
+                    let (exit, out, _) = checks::exec(&dir, &cmd, timeout)?;
+                    if exit != 0 {
+                        return Ok(validation_stage(&cmd, exit, &out, true));
+                    }
                 }
-            }
-            let (exit, out, _) = checks::exec(&dir, &task.hidden.cmd, timeout)?;
-            Ok(validation_stage(&task.hidden.cmd, exit, &out, false))
-        })();
-        let _ = std::fs::remove_dir_all(&dir);
-        stages.push(result?);
+                let (exit, out, _) = checks::exec(&dir, &task.hidden.cmd, timeout)?;
+                Ok(validation_stage(&task.hidden.cmd, exit, &out, false))
+            })();
+            let _ = std::fs::remove_dir_all(&dir);
+            let stage = result?;
+            let runnable = matches!(stage.status, ValidationStatus::Passed | ValidationStatus::TestFailure);
+            stages.push(stage);
+            if !runnable { break; } // already unsound; do not repeat compiler errors or timeouts
+        }
+        phases.push(stages);
     }
-    Ok(Validation { base: stages.remove(0), fixed: stages.remove(0) })
+    let base_runs = phases.remove(0);
+    let fixed_runs = phases.remove(0);
+    let base = base_runs.iter().find(|r| r.status != ValidationStatus::TestFailure).unwrap_or(&base_runs[0]).clone();
+    let fixed = fixed_runs.iter().find(|r| r.status != ValidationStatus::Passed).unwrap_or(&fixed_runs[0]).clone();
+    Ok(Validation { base, fixed, base_runs, fixed_runs })
 }
 
 /// Backwards-compatible summary: the first bool means a genuine test failure, not a build error.

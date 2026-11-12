@@ -355,3 +355,24 @@ fn validation_rejects_missing_tools_and_python_collection_errors() {
     assert_eq!(result.base.status, eval::ValidationStatus::InfrastructureFailure);
     assert!(!result.accepted());
 }
+
+#[test]
+fn validation_rejects_a_reference_that_only_passes_sometimes() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("calc.py"), "value = 0\n").unwrap();
+    fs::write(repo.join("test_calc.py"), "import calc\n").unwrap();
+    git(&repo, &["init", "-q"]); git(&repo, &["add", "-A"]); git(&repo, &["commit", "-qm", "base"]);
+    fs::write(repo.join("calc.py"), "value = 1\n").unwrap();
+    fs::write(repo.join("test_calc.py"), "import calc, sys\nfrom pathlib import Path\nassert calc.value == 1\np = Path(sys.argv[1])\nn = int(p.read_text()) + 1 if p.exists() else 1\np.write_text(str(n))\nassert n % 2 == 1\n").unwrap();
+    git(&repo, &["commit", "-qam", "flaky reference"]);
+    let mut t = eval::mine(&repo, &eval::MineOpts { limit: 5, max_code_lines: 100 }).unwrap().remove(0);
+    t.hidden.cmd = format!("python3 test_calc.py {} 2>&1", d.path().join("counter").display());
+    let result = eval::validate_detailed(&t, &d.path().join("scratch")).unwrap();
+    assert!(!result.accepted());
+    assert_eq!(result.reason(), "fixed_inconsistent");
+    assert_eq!(result.base_runs.len(), 3);
+    assert_eq!(result.fixed_runs.iter().map(|r| r.status).collect::<Vec<_>>(), vec![eval::ValidationStatus::Passed, eval::ValidationStatus::TestFailure, eval::ValidationStatus::Passed]);
+    assert_eq!(result.fixed.status, eval::ValidationStatus::TestFailure);
+}

@@ -235,6 +235,9 @@ enum EvalCmd {
         /// Keep only tasks whose hidden tests fail at the base and pass at the commit (runs them twice)
         #[arg(long)]
         validate: bool,
+        /// Repetitions per validation version; all base runs must fail and all fixed runs pass
+        #[arg(long, default_value_t = 3)]
+        validation_runs: usize,
         /// Calls per mined task; edit max_steps in an individual task JSON to override
         #[arg(long, default_value_t = 40)]
         max_steps: usize,
@@ -302,10 +305,10 @@ fn eval_cmd(cmd: &EvalCmd) -> Result<()> {
         std::env::set_var("CARGO_TARGET_DIR", runestone::engine::rune_home().join("cache/cargo-target"));
     }
     match cmd {
-        EvalCmd::Mine { repo, out, limit, max_code_lines, validate, jobs, max_steps } => {
+        EvalCmd::Mine { repo, out, limit, max_code_lines, validate, jobs, max_steps, validation_runs } => {
             let mut tasks = eval::mine(repo, &eval::MineOpts { limit: *limit, max_code_lines: *max_code_lines })?;
-            if *max_steps == 0 {
-                bail!("--max-steps must be positive");
+            if *max_steps == 0 || *validation_runs == 0 {
+                bail!("--max-steps and --validation-runs must be positive");
             }
             for task in &mut tasks {
                 task.max_steps = *max_steps;
@@ -322,7 +325,7 @@ fn eval_cmd(cmd: &EvalCmd) -> Result<()> {
                         s.spawn(|| loop {
                             let next = queue.lock().unwrap().next();
                             let Some((rank, t)) = next else { break };
-                            let record = match eval::validate_detailed(t, &scratch) {
+                            let record = match eval::validate_repeated(t, &scratch, *validation_runs) {
                                 Ok(v) => {
                                     if v.accepted() {
                                         keep.lock().unwrap().insert(t.name.clone());

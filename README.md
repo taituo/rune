@@ -76,7 +76,9 @@ rune eval report eval/out                      # report.md + report.json from th
 
 Mining records changed files, hunks and code lines in each task's `change` object and orders by files,
 then hunks, then code lines. `--validate` accepts only tests that compile and fail at the base, and pass
-at the source commit. New-API compile failures, collection errors, timeouts and missing tools are
+at the source commit. Each side runs three times by default (`--validation-runs N`); inconsistent
+results are rejected and every repetition is saved. A reference that only passes by luck is not a
+sound task. New-API compile failures, collection errors, timeouts and missing tools are
 rejected, rather than counted as regressions. Per-candidate reasons and compiler/test diagnostics go to
 `eval/tasks.validation.json` (beside the task directory). Rejected candidates are removed if they were
 previously written to that directory. Interface signatures are not inferred or added to the prompt.
